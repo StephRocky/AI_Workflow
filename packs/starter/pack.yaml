@@ -1,0 +1,76 @@
+# ==============================================================================
+# AI_Workflow 官方标准示范 Pack（starter）
+#
+# 本文件刻意列举了微内核引擎支持的所有 pack.yaml 配置项及其缺省值说明。
+# 核心原则：引擎只负责「多源继承、1:1 投影、四层覆写、入口/忽略块注入、脚手架、
+# 命名生成器与完整性锁验」；本示范中的「岗位、排班 roster、事件总线、归档隔离、
+# 倒金字塔」均属于本工作流 Pack 自行定义的业务概念，引擎本身对此零感知。
+# ==============================================================================
+
+# [必填] 协议版本号，当前固定为 2
+schema_version: 2
+
+# [必填] Pack 唯一标识（仅允许小写字母、数字与连字符，匹配 ^[a-z0-9][a-z0-9-]*$）
+name: "starter"
+
+# [必填] 语义化版本号（SemVer）
+version: "2.0.0"
+
+# [必填] 一句话简介
+description: "标准最小化开源示范 Pack：完整示范零假设微内核全部配置项，以及工作流如何自主定义岗位、排班、事件总线与命名生成器"
+
+# [可选 | 缺省值: "zh"] 引擎兜底提示语与默认注释语言（目前支持 "zh"）
+locale: "zh"
+
+# [可选 | 缺省值: []] 继承的父 Pack 列表（按声明顺序合并，当前 Pack 覆写父 Pack）
+# 支持协议：file:<path> | git+https://... | git+ssh://... | tgz:<path> | npm:<pkg>
+# 对象写法支持：{ source, ref?, subdir?, sha256? }
+extends: []
+
+# [可选 | 缺省值: "content"] Pack 内 1:1 投影到业务项目 .ai-workflow/ 的内容目录
+# 注意：.ai-workflow/.lock.json 与 .ai-workflow/config.yaml 为引擎保留控制文件，不可冲突
+content_dir: "content"
+
+# [可选 | 缺省值: 未启用] wf init 时 1:1 落盘到业务项目根目录的脚手架目录
+# 规则：已有文件自动跳过不覆盖；以 .tmpl 结尾的文件渲染 {{PROJECT_NAME}} / {{DATE}} 并去后缀；禁止写入控制路径
+scaffold_dir: "scaffold"
+
+# [可选 | 缺省值: 1 行中性入口提示] 注入业务项目根 AGENTS.md 受管区块的内容
+# 支持两种写法：内联字符串 entry: "> ..." 或外部文件 entry: { file: "entry.md" }
+entry:
+  file: "entry.md"
+
+# [可选 | 缺省值: []] 追加到业务项目 .gitignore 受管区块的规则（引擎始终自动附加 5 条引擎控制面忽略）
+# 支持两种写法：字符串数组 gitignore: [...] 或外部文件 gitignore: { file: "gitignore.txt" }
+gitignore:
+  - "docs/wip/*"
+  - "!docs/wip/README.md"
+  - "docs/archive/*"
+  - "!docs/archive/README.md"
+
+# [可选 | 缺省值: {}] 任意自由键值默认配置（按「父 Pack -> 子 Pack -> .ai-project.yaml -> .ai-project.local.yaml」四层深度合并）
+# 非空时引擎自动将其确定性输出为 .ai-workflow/config.yaml，引擎完全不解析、不校验其中的业务语义。
+# 本示范 Pack 自行约定使用 config.roster 承载多 Agent 岗位排班：
+config:
+  roster:
+    builder: []
+    reviewer: []
+
+# [可选 | 缺省值: {}] 命名模板生成器，通过 `wf new <name> <id> [--title ...] [--var k=v]` 实例化
+# 快捷别名：`wf task <id>` 等价于 `wf new task <id>`
+# 内置模板变量：{{ID}}、{{TITLE}}、{{DATE}}、{{GENERATOR}}（以及兼容别名 {{TASK_ID}}、{{TASK_TITLE}}）
+generators:
+  task:
+    # [必填] 输出根目录，最终原子生成到 <output_dir>/<id>/
+    output_dir: "docs/wip"
+    # [可选 | 缺省值: 未启用，此时生成默认 README.md] 相对于 .ai-workflow/（已含四层叠加）的模板目录
+    templates_dir: "templates/task"
+    # [可选 | 缺省值: {}] 模板默认标量变量（支持 string / number / boolean，可被 --var key=val 覆盖）
+    default_vars:
+      PHASE: "1-plan"
+      ROLE: "builder"
+  adr:
+    output_dir: "docs/decisions"
+    templates_dir: "templates/adr"
+    default_vars:
+      STATUS: "proposed"

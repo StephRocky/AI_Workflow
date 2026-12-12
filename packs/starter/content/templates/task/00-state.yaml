@@ -1,0 +1,5 @@
+id: {{ID}}
+title: {{TITLE}}
+phase: {{PHASE}} # 1-plan | 2-impl | 2-review | 3-done
+current_role: {{ROLE}} # builder | reviewer | human
+updated_at: {{DATE}}
