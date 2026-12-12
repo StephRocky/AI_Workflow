@@ -40,7 +40,7 @@
     }
   },
   "scripts": {
-    "build": "tsup src/index.ts src/bin.ts --format esm --dts --clean --target node20",
+    "build": "tsup src/index.ts src/bin.ts --format esm --dts --clean --target node20 --minify-syntax --minify-whitespace",
     "typecheck": "tsc --noEmit",
     "lint": "biome check src tests",
     "format": "biome check --write src tests",

@@ -1,5 +1,6 @@
 import path from "node:path";
 import { parseArgs } from "node:util";
+import packageMetadata from "../package.json" with { type: "json" };
 import {
   bundlePack,
   doctorProject,
@@ -12,7 +13,7 @@ import {
 } from "./engine.js";
 import { type DiagnosticItem, WfError } from "./types.js";
 
-export const CLI_VERSION = "2.0.0-alpha.4";
+export const CLI_VERSION = packageMetadata.version;
 
 export interface CliIO {
   stdout: (line: string) => void;

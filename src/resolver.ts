@@ -111,6 +111,13 @@ export function parseSourceUri(sourceRef: PackSourceRef): ParsedSource {
       sourceError();
     }
     if (url.protocol === "file:") localPath(url.href);
+    if (fragment !== undefined && sourceRef.ref !== undefined) {
+      throw new WfError(
+        "ERR_GIT_REF",
+        "Specify the Git ref once, using either a URL fragment (#ref) or a separate ref field or --ref option.",
+        2,
+      );
+    }
     const ref = sourceRef.ref ?? fragment;
     if (
       ref !== undefined &&

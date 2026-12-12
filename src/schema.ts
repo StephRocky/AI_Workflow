@@ -1,4 +1,4 @@
-import { isAlias, isMap, isScalar, parseDocument, stringify } from "yaml";
+import { createRequire } from "node:module";
 import { assertSafeRelativePath, portablePathKey } from "./fs-safe.js";
 import { normalizeLocale } from "./i18n.js";
 import {
@@ -21,6 +21,7 @@ const VERSION_RE =
   /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const MAX_CONFIG_DEPTH = 16;
+const require = createRequire(import.meta.url);
 
 export const DEFAULT_CONTENT_DIR = "content";
 const RESERVED_PROJECTION_KEYS: ReadonlySet<string> = new Set([".lock.json", "config.yaml"]);
@@ -298,6 +299,7 @@ export function parseYamlStrict(content: string, sourceLabel: string): Record<st
   }
   let parsed: unknown;
   try {
+    const { isAlias, isMap, isScalar, parseDocument } = require("yaml") as typeof import("yaml");
     const document = parseDocument(content, {
       uniqueKeys: true,
       merge: false,
@@ -586,22 +588,7 @@ export function parseProjectConfig(baseYaml: string, localYaml?: string): Projec
     }
     workflowEnabled = base.workflow_enabled;
   }
-  if (local?.workflow_enabled !== undefined) {
-    if (typeof local.workflow_enabled !== "boolean") {
-      throw new WfError(
-        "ERR_SCHEMA",
-        `.ai-project.local.yaml: "workflow_enabled" must be a boolean.`,
-        2,
-      );
-    }
-    workflowEnabled = local.workflow_enabled;
-  }
-
-  const basePackSource = parsePackSourceRef(base.pack, ".ai-project.yaml.pack");
-  const packSource =
-    local?.pack !== undefined
-      ? parsePackSourceRef(local.pack, ".ai-project.local.yaml.pack")
-      : basePackSource;
+  const packSource = parsePackSourceRef(base.pack, ".ai-project.yaml.pack");
 
   const baseLocaleRaw = optionalString(base, "locale", ".ai-project.yaml");
   const localLocaleRaw =
@@ -635,6 +622,7 @@ export function parseProjectConfig(baseYaml: string, localYaml?: string): Projec
 }
 
 export function serializeYaml(data: unknown): string {
+  const { stringify } = require("yaml") as typeof import("yaml");
   return stringify(data, { lineWidth: 100 });
 }
 

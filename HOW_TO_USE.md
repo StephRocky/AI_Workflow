@@ -21,9 +21,9 @@
 
 ```yaml
 schema_version: 2
-name: "my-writing-pack"
-version: "1.0.0"
-description: "个人专栏写作与审稿工作流"
+name: "my-pack"
+version: "0.1.0"
+description: "Custom AI workflow pack."
 ```
 
 除了这 4 项必填外，其他功能全部按需添加，不用就不写。
@@ -65,9 +65,12 @@ generators:
 wf new article ep-01 --title "第一篇专栏" --var STATUS=待审
 ```
 
-工具就会自动把模板复制到 `drafts/ep-01/`，并把模板文件里的占位符替换掉：
+生成前，`wf new` 和 `wf task` 会检查当前 Pack、配置和覆盖层是否与 `.ai-workflow/` 的同步快照一致。更新后先运行 `wf sync`，再生成目录。
+
+工具会把模板复制到 `drafts/ep-01/` 并替换占位符。
+
 - **内置变量**（不用配就能直接用）：`{{ID}}`（编号）、`{{TITLE}}`（标题）、`{{DATE}}`（今天日期）、`{{GENERATOR}}`（生成器名）；同时兼容旧写法 `{{TASK_ID}}`、`{{TASK_TITLE}}`。
-- **自定义变量**：写在 `default_vars` 里，也可以在命令行用 `--var 变量名=值` 临时覆盖。
+- **自定义变量**：写在 `default_vars` 里，也可以在命令行用 `--var 变量名=值` 临时覆盖。编号由命令的位置参数决定，标题由 `--title` 决定，省略时使用编号。`--var` 只接受自定义变量名。
 - **非文本文件**：模板里的图片等二进制文件会原样复制，不会损坏。
 - **快捷别名**：如果你把生成器命名为 `task`，那么 `wf task 001` 等价于 `wf new task 001`。
 
@@ -85,15 +88,19 @@ config:
   tone: "轻松易懂"
 ```
 
-如果团队里某位成员想在本机做一点**不影响别人**的调整（比如临时换成本地调试的 Pack，或者改一下自己的配置），可以新建一个 `.ai-project.local.yaml`（会自动被 Git 忽略），只写想覆盖的那几项即可。
+每个项目在 `.ai-project.yaml` 中指定一个 Pack 来源。投影内容、模板生成器以及 `AGENTS.md` 和 `.gitignore` 的受管规则都基于这同一份 Pack。
+
+团队设置写在 `.ai-project.yaml` 的 `config` 下，个人设置写在 `.ai-project.local.yaml` 的 `config` 下。工具先合并 Pack 和团队设置，再叠加个人设置。
+
+工具会忽略 `.ai-project.local.yaml` 中的顶层 `pack` 和 `workflow_enabled`。更换 Pack 来源或设置工作流开关时，编辑 `.ai-project.yaml`。
 
 ### 1. 项目配置文件字段一览
 
 | 字段名 | 项目文件必填 | 默认值 | 本地文件可覆盖 | 说明 |
 | :--- | :---: | :--- | :---: | :--- |
 | `schema_version` | 是 | 无 | 否（本地文件可不写） | 固定填 `2`。 |
-| `pack` | 是 | 无 | 是 | 要使用的工作流 Pack 来源，可以直接写字符串地址，也可以写成带参数的对象。 |
-| `workflow_enabled` | 否 | `true` | 是 | 设为 `false` 可临时停用当前项目的工作流（`wf sync` 和 `wf new` 会提示已停用并停止执行）。 |
+| `pack` | 是 | 无 | 否 | 项目统一的 Pack 来源，可以直接写字符串地址，也可以写成带参数的对象。 |
+| `workflow_enabled` | 否 | `true` | 否 | 设为 `false` 可临时停用当前项目的工作流（`wf sync` 和 `wf new` 会提示已停用并停止执行）。 |
 | `locale` | 否 | 跟随 Pack | 是 | 覆盖提示语语言，目前支持 `"zh"`。 |
 | `config` | 否 | `{}` | 是（自动合并） | 项目级或个人级的自定义配置，会和 Pack 的默认 `config` 合并后写入 `.ai-workflow/config.yaml`。 |
 
@@ -111,7 +118,7 @@ config:
 | 字段名 | 必填 | 适用来源 | 说明 |
 | :--- | :---: | :--- | :--- |
 | `source` | 是 | 全部 | 上面列出的任意来源地址。 |
-| `ref` | 否 | Git | 指定分支名、标签（如 `v1.0.0`）或具体某次提交的 Commit ID，不填默认用仓库默认分支。 |
+| `ref` | 否 | Git | 指定分支、标签或提交 ID。URL 的 `#ref` 和独立 `ref` 字段只能选一种，`wf init --ref` 也遵守此规则。两者都省略时使用仓库默认分支。 |
 | `subdir` | 否 | Git | 如果一个 Git 仓库里放了多个 Pack，用它指定子目录路径（例如 `packs/writing`）。 |
 | `sha256` | 否 | Git / `tgz:` | 64 位 SHA-256 校验码，用来确认下载或离线拿到的包没有被篡改。 |
 

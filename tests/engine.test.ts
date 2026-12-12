@@ -604,6 +604,10 @@ generators:
       cwd: ws,
     };
 
+    const metadata = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8"));
+    expect(runCli(["--version", "--json"], io)).toBe(0);
+    expect(JSON.parse(out.at(-1) ?? "{}")).toEqual({ version: metadata.version });
+
     const badArgs = runCli(["init", projectDir, "--json"], io);
     expect(badArgs).toBe(2);
     expect(JSON.parse(out.at(-1) ?? "{}").error.code).toBe("ERR_MISSING_ARG");
@@ -658,6 +662,9 @@ generators:
     );
     expect(dupVar).toBe(2);
     expect(JSON.parse(out.at(-1) ?? "{}").error.code).toBe("ERR_INVALID_VAR");
+    const reservedVar = runCli(["task", "feat-2", projectDir, "--var", "id=other", "--json"], io);
+    expect(reservedVar).toBe(2);
+    expect(JSON.parse(out.at(-1) ?? "{}").error.message).toContain('variable "ID"');
 
     // Pack validate & bundle CLI
     const valid = runCli(["pack", "validate", STARTER_PACK, "--json"], io);
@@ -697,6 +704,23 @@ describe("Security regressions for pack inputs, archives, and filesystem", () =>
     expect(parseSourceUri({ source: `file:${pathToFileURL(STARTER_PACK).href}` }).target).toBe(
       STARTER_PACK,
     );
+  });
+
+  it("accepts one Git revision and rejects duplicate declarations before fetching", () => {
+    const source = "git+https://example.invalid/pack.git";
+    expect(parseSourceUri({ source, ref: "v1" }).ref).toBe("v1");
+    expect(parseSourceUri({ source: `${source}#v1` }).ref).toBe("v1");
+    expect(parseSourceUri({ source }).ref).toBeUndefined();
+    for (const ref of ["v1", "v2"]) {
+      expect(() => parseSourceUri({ source: `${source}#v1`, ref })).toThrow(
+        expect.objectContaining({ code: "ERR_GIT_REF", exitCode: 2 }),
+      );
+    }
+    const project = mkTmp("duplicate-git-ref");
+    expect(() => initProject(project, { packSource: `${source}#v1`, packRef: "v2" })).toThrow(
+      expect.objectContaining({ code: "ERR_GIT_REF", exitCode: 2 }),
+    );
+    expect(fs.readdirSync(project)).toEqual([]);
   });
 
   it("resolves the same Git source concurrently and refuses tampered cached archives", async () => {
@@ -975,13 +999,19 @@ describe("Micro-kernel integrity regressions", () => {
     fs.mkdirSync(path.join(pack, "content", "templates", "task"), { recursive: true });
     fs.writeFileSync(
       path.join(pack, "content", "templates", "task", "meta.yaml"),
-      'id: {{ID}}\nflag: {{FLAG}}\ncount: {{COUNT}}\ntitle: "prefix {{TITLE}}"\n',
+      'id: {{ID}}\ntask_id: {{TASK_ID}}\nflag: {{FLAG}}\ncount: {{COUNT}}\ntitle: "prefix {{TITLE}}"\ntask_title: {{TASK_TITLE}}\n',
     );
     const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0x00]);
     fs.writeFileSync(path.join(pack, "content", "templates", "task", "logo.png"), pngBytes);
 
     const project = path.join(ws, "app");
     initProject(project, { packSource: `file:${pack}` });
+    for (const key of ["id", "TASK_ID", "title", "TASK_TITLE", "DATE", "GENERATOR"]) {
+      expect(() => createTask(project, "t-1", { vars: { [key]: "override" } })).toThrow(
+        expect.objectContaining({ code: "ERR_INVALID_VAR", exitCode: 2 }),
+      );
+    }
+    expect(fs.existsSync(path.join(project, "out/t-1"))).toBe(false);
     const res = generateFromTemplate(project, "task", "t-1", {
       title: 'quoted: "value"',
       vars: { flag: "true" },
@@ -992,11 +1022,64 @@ describe("Micro-kernel integrity regressions", () => {
     );
     expect(parsed).toEqual({
       id: "t-1",
+      task_id: "t-1",
       flag: true,
       count: 3,
       title: 'prefix quoted: "value"',
+      task_title: 'quoted: "value"',
     });
     expect(fs.readFileSync(path.join(res.output_dir, "logo.png")).equals(pngBytes)).toBe(true);
+  });
+
+  it("requires a synced projection before generation and refreshes only through sync", () => {
+    const root = mkTmp("generator-snapshot");
+    const pack = path.join(root, "pack");
+    const project = path.join(root, "project");
+    fs.cpSync(STARTER_PACK, pack, { recursive: true });
+    initProject(project, { packSource: `file:${pack}` });
+    const file = "templates/task/01-plan.md";
+    const template = path.join(pack, "content", file);
+    const projection = path.join(project, ".ai-workflow");
+    const lockPath = path.join(projection, ".lock.json");
+    const overlay = path.join(project, ".ai-overrides.local", "templates/task/01-plan.append.md");
+    const out = path.join(project, "docs/wip/synced");
+    fs.mkdirSync(path.dirname(overlay), { recursive: true });
+    const changes = [
+      () => fs.appendFileSync(template, "\nUpdated Pack template.\n"),
+      () => fs.writeFileSync(overlay, "Personal overlay.\n"),
+      () =>
+        fs.writeFileSync(path.join(project, ".ai-project.local.yaml"), "config: {tone: local}\n"),
+      () => fs.appendFileSync(path.join(projection, file), "\nTampered projection.\n"),
+    ];
+    for (const change of changes) {
+      const lock = fs.readFileSync(lockPath);
+      change();
+      expect(() => createTask(project, "synced")).toThrow(
+        expect.objectContaining({
+          code: "ERR_SYNC_REQUIRED",
+          message: expect.stringContaining("wf sync"),
+        }),
+      );
+      expect(fs.readFileSync(lockPath)).toEqual(lock);
+      expect(fs.existsSync(out)).toBe(false);
+      syncProject(project);
+    }
+
+    fs.unlinkSync(lockPath);
+    expect(() => createTask(project, "synced")).toThrow(
+      expect.objectContaining({ code: "ERR_UNMANAGED_WORKFLOW_DIR" }),
+    );
+    expect(fs.existsSync(out)).toBe(false);
+    fs.renameSync(projection, path.join(root, "unmanaged-projection"));
+    expect(() => createTask(project, "synced")).toThrow(
+      expect.objectContaining({ code: "ERR_SYNC_REQUIRED" }),
+    );
+    syncProject(project);
+    const task = createTask(project, "synced");
+    const output = fs.readFileSync(path.join(task.output_dir, "01-plan.md"), "utf8");
+    expect(output).toContain("Updated Pack template.");
+    expect(output).toContain("Personal overlay.");
+    expect(output).not.toContain("Tampered projection.");
   });
 
   it("reports pending cleanup without reversing a successfully published init", () => {
@@ -1154,35 +1237,39 @@ describe("Alpha.2 privacy, source and configuration boundaries", () => {
     expect(doctorProject(project).ok).toBe(true);
   });
 
-  it("uses the team entry and ignores while projecting personal content privately", () => {
-    const root = mkTmp("personal-pack");
-    const team = path.join(root, "team");
-    const personal = path.join(root, "personal");
+  it("uses one Pack for shared files and generators with personal settings and overlays", () => {
+    const root = mkTmp("shared-pack");
+    const pack = path.join(root, "pack");
     const project = path.join(root, "project");
-    initPack(team, { name: "team" });
-    initPack(personal, { name: "personal" });
-    fs.appendFileSync(path.join(team, "pack.yaml"), "entry: Team entry\n");
+    initPack(pack, { name: "team" });
     fs.appendFileSync(
-      path.join(personal, "pack.yaml"),
-      'entry: Personal entry\ngitignore: ["personal.cache"]\n',
+      path.join(pack, "pack.yaml"),
+      "entry: Team entry\ngitignore: [team.cache]\nconfig: {shared: true}\ngenerators:\n  task:\n    output_dir: tasks\n    templates_dir: templates/task\n",
     );
-    fs.mkdirSync(path.join(personal, "content"));
-    fs.writeFileSync(path.join(personal, "content", "notes.md"), "Private notes\n");
+    const templates = path.join(pack, "content", "templates", "task");
+    fs.mkdirSync(templates, { recursive: true });
+    fs.writeFileSync(path.join(templates, "guide.md"), "# {{TITLE}}\n");
     fs.mkdirSync(project);
     const localConfig = path.join(project, ".ai-project.local.yaml");
-    fs.writeFileSync(localConfig, `pack: "file:${personal}"\nconfig: {local_answer: 'personal'}\n`);
-    const result = initProject(project, { packSource: `file:${team}` });
-    expect(result.sync.pack_name).toBe("personal");
+    fs.writeFileSync(localConfig, "config: {tone: personal, pack: custom-data}\n");
+    const personalTemplates = path.join(project, ".ai-overrides.local", "templates", "task");
+    fs.mkdirSync(personalTemplates, { recursive: true });
+    fs.writeFileSync(path.join(personalTemplates, "guide.append.md"), "Private notes\n");
+    const result = initProject(project, { packSource: `file:${pack}`, config: { tone: "team" } });
+    expect(result.sync.pack_name).toBe("team");
     const agents = path.join(project, "AGENTS.md");
     const ignore = path.join(project, ".gitignore");
     expect(fs.readFileSync(agents, "utf8")).toContain("Team entry");
-    expect(fs.readFileSync(agents, "utf8")).not.toContain("Personal entry");
-    expect(fs.readFileSync(ignore, "utf8")).not.toContain("personal.cache");
-    const notes = path.join(project, ".ai-workflow/notes.md");
-    expect(fs.readFileSync(notes, "utf8")).toBe("Private notes\n");
+    expect(fs.readFileSync(ignore, "utf8")).toContain("team.cache");
+    const task = createTask(project, "sample", { title: "Shared template" });
+    expect(fs.readFileSync(path.join(task.output_dir, "guide.md"), "utf8")).toBe(
+      "# Shared template\n\nPrivate notes\n",
+    );
     const settings = path.join(project, ".ai-workflow/config.yaml");
-    expect(parseYamlStrict(fs.readFileSync(settings, "utf8"), "fixture")).toMatchObject({
-      local_answer: "personal",
+    expect(parseYamlStrict(fs.readFileSync(settings, "utf8"), "fixture")).toEqual({
+      shared: true,
+      tone: "personal",
+      pack: "custom-data",
     });
     expect(doctorProject(project).ok).toBe(true);
     if (process.platform !== "win32") {
@@ -1202,8 +1289,69 @@ describe("Alpha.2 privacy, source and configuration boundaries", () => {
     syncProject(project);
     expect(fs.readFileSync(agents)).toEqual(agentsBefore);
     expect(fs.readFileSync(ignore)).toEqual(ignoreBefore);
-    expect(fs.existsSync(settings)).toBe(false);
-    expect(fs.existsSync(notes)).toBe(false);
+    expect(parseYamlStrict(fs.readFileSync(settings, "utf8"), "fixture")).toEqual({
+      shared: true,
+      tone: "team",
+    });
+  });
+
+  it("ignores a personal Pack source during initialization, sync, and generation", () => {
+    const root = mkTmp("local-pack-override");
+    const alternate = path.join(root, "alternate");
+    initPack(alternate, { name: "alternate" });
+    const alternateSource = JSON.stringify(`file:${alternate}`);
+    const packSource = `file:${STARTER_PACK}`;
+    const project = path.join(root, "project");
+    fs.mkdirSync(project);
+    const local = path.join(project, ".ai-project.local.yaml");
+    fs.writeFileSync(local, `pack: {source: ${alternateSource}}\nconfig: {tone: personal}\n`);
+    expect(initProject(project, { packSource }).sync.pack_name).toBe("starter");
+    const lock = path.join(project, ".ai-workflow/.lock.json");
+    const lockBefore = fs.readFileSync(lock);
+    for (const source of [alternateSource, "{source: false, ref: 1}", "null"]) {
+      const yaml = `pack: ${source}\nconfig: {tone: personal}\n`;
+      fs.writeFileSync(local, yaml);
+      expect(syncProject(project).pack_name).toBe("starter");
+      expect(doctorProject(project)).toMatchObject({ ok: true, pack_name: "starter" });
+      expect(fs.readFileSync(local, "utf8")).toBe(yaml);
+    }
+    expect(fs.readFileSync(lock)).toEqual(lockBefore);
+    fs.writeFileSync(local, `pack: ${alternateSource}\nconfig: {tone: personal}\n`);
+    const task = createTask(project, "sample");
+    expect(task.created_files).toContain("docs/wip/sample/00-state.yaml");
+    const settingsPath = path.join(project, ".ai-workflow/config.yaml");
+    expect(parseYamlStrict(fs.readFileSync(settingsPath, "utf8"), settingsPath)).toMatchObject({
+      tone: "personal",
+    });
+
+    fs.writeFileSync(path.join(project, ".ai-project.yaml"), "schema_version: 2\n");
+    expect(() => syncProject(project)).toThrow(expect.objectContaining({ code: "ERR_SCHEMA" }));
+  });
+
+  it("takes workflow enablement only from the project config", () => {
+    const project = mkTmp("project-workflow-enabled");
+    const packSource = `file:${STARTER_PACK}`;
+    const local = path.join(project, ".ai-project.local.yaml");
+    fs.writeFileSync(local, "workflow_enabled: false\nconfig: {tone: personal}\n");
+    expect(initProject(project, { packSource }).sync.pack_name).toBe("starter");
+
+    const config = path.join(project, ".ai-project.yaml");
+    const original = fs.readFileSync(config, "utf8");
+    fs.writeFileSync(config, original.replace("workflow_enabled: true\n", ""));
+    expect(syncProject(project).pack_name).toBe("starter");
+    expect(createTask(project, "enabled").generator).toBe("task");
+
+    fs.writeFileSync(config, original.replace("workflow_enabled: true", "workflow_enabled: false"));
+    fs.writeFileSync(local, "workflow_enabled: true\n");
+    const disabled = expect.objectContaining({ code: "ERR_WORKFLOW_DISABLED" });
+    expect(() => initProject(project, { packSource })).toThrow(disabled);
+    expect(() => syncProject(project)).toThrow(disabled);
+    expect(() => createTask(project, "disabled")).toThrow(disabled);
+    expect(doctorProject(project)).toMatchObject({
+      ok: true,
+      diagnostics: [{ code: "WORKFLOW_DISABLED" }],
+    });
+    expect(fs.existsSync(path.join(project, "docs/wip/disabled"))).toBe(false);
   });
 
   it("rejects ignored reserved content and metadata sources consistently", () => {
@@ -1464,6 +1612,27 @@ describe("Alpha.2 privacy, source and configuration boundaries", () => {
     expect(readBufferSafe(root, file, 6).toString()).toBe("update");
   });
 
+  it("rejects a different file at the requested path after opening the original", () => {
+    const root = mkTmp("read-replaced-path");
+    const file = path.join(root, "data.txt");
+    const replacement = path.join(root, "replacement.txt");
+    fs.writeFileSync(file, "original");
+    fs.writeFileSync(replacement, "replaced");
+    const fstat = fs.fstatSync;
+    const spy = vi.spyOn(fs, "fstatSync").mockImplementationOnce((...args) => {
+      fs.renameSync(replacement, file);
+      return Reflect.apply(fstat, fs, args);
+    });
+    try {
+      expect(() => readBufferSafe(root, file, 8)).toThrow(
+        expect.objectContaining({ code: "ERR_CONCURRENT_READ" }),
+      );
+    } finally {
+      spy.mockRestore();
+    }
+    expect(readBufferSafe(root, file, 8).toString()).toBe("replaced");
+  });
+
   it.each([".lock.json", "roles/builder.md"])(
     "rebuilds a projection with a byte-identical hard link at %s",
     (relative) => {
@@ -1576,7 +1745,6 @@ describe("Alpha.2 privacy, source and configuration boundaries", () => {
     initProject(project, { packSource: `file:${STARTER_PACK}` });
     const wfDir = path.join(project, ".ai-workflow");
     const extra = path.join(wfDir, ".keep-until-sync-succeeds");
-    fs.writeFileSync(extra, "old projection");
     const lock = fs.readFileSync(path.join(wfDir, ".lock.json"));
     const archive = createDeterministicTarGz([{ path: "file.md", data: Buffer.from("entry") }]);
     const extractDir = path.join(root, "extracted");
@@ -1584,8 +1752,9 @@ describe("Alpha.2 privacy, source and configuration boundaries", () => {
       throw new Error("fixture flush failure");
     });
     try {
-      expect(() => syncProject(project)).toThrow("fixture flush failure");
       expect(() => createTask(project, "flush-failure")).toThrow("fixture flush failure");
+      fs.writeFileSync(extra, "old projection");
+      expect(() => syncProject(project)).toThrow("fixture flush failure");
       expect(() => extractTarGzSafe(archive, extractDir)).toThrow("fixture flush failure");
     } finally {
       spy.mockRestore();
@@ -1605,8 +1774,8 @@ describe("Workflow uninstallation (wf uninstall)", () => {
     const project = mkTmp("uninstall-fresh");
     initProject(project, { packSource: `file:${STARTER_PACK}` });
     fs.writeFileSync(path.join(project, ".ai-project.local.yaml"), "config: { local: true }\n");
-    createTask(project, "feat-keep", { title: "保留任务" });
     syncProject(project);
+    createTask(project, "feat-keep", { title: "保留任务" });
 
     const res = uninstallProject(project);
     expect(res.dry_run).toBe(false);

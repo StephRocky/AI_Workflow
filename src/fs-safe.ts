@@ -87,6 +87,10 @@ export function lstatIfPresent(file: string): fs.Stats | undefined {
 }
 
 export function assertNoSymlinkPath(rootDir: string, targetPath: string): void {
+  inspectPath(rootDir, targetPath);
+}
+
+function inspectPath(rootDir: string, targetPath: string): fs.Stats | undefined {
   const absRoot = path.resolve(rootDir);
   const absTarget = path.resolve(targetPath);
 
@@ -96,30 +100,22 @@ export function assertNoSymlinkPath(rootDir: string, targetPath: string): void {
   }
 
   // Verify root itself exists and is not a symlink escape
-  const rootStat = lstatIfPresent(absRoot);
-  if (rootStat) {
-    if (rootStat.isSymbolicLink()) {
-      throw new WfError(
-        "ERR_SYMLINK_ROOT",
-        `Root directory cannot be a symbolic link: "${absRoot}"`,
-        2,
-      );
-    }
+  let stat = lstatIfPresent(absRoot);
+  if (stat?.isSymbolicLink()) {
+    throw new WfError(
+      "ERR_SYMLINK_ROOT",
+      `Root directory cannot be a symbolic link: "${absRoot}"`,
+      2,
+    );
   }
-
-  if (rel === "") {
-    return;
-  }
+  if (!rel || !stat) return stat;
 
   const segments = rel.split(path.sep).filter(Boolean);
   let cursor = absRoot;
   for (const seg of segments) {
     cursor = path.join(cursor, seg);
-    const stat = lstatIfPresent(cursor);
-    if (!stat) {
-      // Once a component does not exist yet, remaining segments cannot be symlinks.
-      break;
-    }
+    stat = lstatIfPresent(cursor);
+    if (!stat) return undefined;
     if (stat.isSymbolicLink()) {
       throw new WfError(
         "ERR_SYMLINK_ESCAPE",
@@ -128,6 +124,7 @@ export function assertNoSymlinkPath(rootDir: string, targetPath: string): void {
       );
     }
   }
+  return stat;
 }
 
 export function resolveSafeChild(rootDir: string, relPath: string): string {
@@ -242,8 +239,7 @@ function sameReadSnapshot(before: fs.Stats, after: fs.Stats): boolean {
 }
 
 export function readBufferSafe(rootDir: string, filePath: string, maxBytes?: number): Buffer {
-  assertNoSymlinkPath(rootDir, filePath);
-  const before = fs.lstatSync(filePath);
+  const before = inspectPath(rootDir, filePath) ?? fs.lstatSync(filePath);
   if (!before.isFile()) {
     throw new WfError(
       "ERR_NOT_REGULAR_FILE",
@@ -256,12 +252,12 @@ export function readBufferSafe(rootDir: string, filePath: string, maxBytes?: num
     fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0),
   );
   try {
-    assertNoSymlinkPath(rootDir, filePath);
     const opened = fs.fstatSync(fd);
+    const current = inspectPath(rootDir, filePath) ?? fs.lstatSync(filePath);
     if (
       !opened.isFile() ||
       !sameReadSnapshot(before, opened) ||
-      !sameReadSnapshot(opened, fs.lstatSync(filePath))
+      !sameReadSnapshot(opened, current)
     ) {
       throw new WfError(
         "ERR_CONCURRENT_READ",
@@ -513,6 +509,12 @@ type ManagedBlockOptions = {
   moveToEnd?: boolean;
 };
 
+function readManagedFile(rootDir: string, targetPath: string): Buffer | undefined {
+  return inspectPath(rootDir, targetPath)
+    ? readBufferSafe(rootDir, targetPath, MAX_MANAGED_FILE_BYTES)
+    : undefined;
+}
+
 export function prepareManagedBlock(
   rootDir: string,
   targetPath: string,
@@ -521,11 +523,7 @@ export function prepareManagedBlock(
   blockContent: string,
   options?: ManagedBlockOptions,
 ): ManagedBlockResult & { original?: Buffer; output?: Buffer } {
-  assertNoSymlinkPath(rootDir, targetPath);
-  const existing = lstatIfPresent(targetPath);
-  const original = existing
-    ? readBufferSafe(rootDir, targetPath, MAX_MANAGED_FILE_BYTES)
-    : undefined;
+  const original = readManagedFile(rootDir, targetPath);
   const { bom, eol, text } = splitPreservingStyle(original ?? Buffer.alloc(0));
   const body = blockContent.trimEnd().replaceAll("\r\n", "\n");
   if (body.split("\n").some((line) => line === startMarker || line === endMarker)) {
@@ -599,17 +597,8 @@ export function prepareRemoveManagedBlock(
   endMarker: string,
   retainedBody?: string,
 ): ManagedBlockRemovalPlan {
-  assertNoSymlinkPath(rootDir, targetPath);
-  const existing = lstatIfPresent(targetPath);
-  if (!existing) return { found: false };
-  if (!existing.isFile()) {
-    throw new WfError(
-      "ERR_NOT_REGULAR_FILE",
-      `Expected a regular file at ${JSON.stringify(targetPath)}.`,
-      2,
-    );
-  }
-  const original = readBufferSafe(rootDir, targetPath, MAX_MANAGED_FILE_BYTES);
+  const original = readManagedFile(rootDir, targetPath);
+  if (!original) return { found: false };
   const { bom, eol, text } = splitPreservingStyle(original);
   const bounds = findManagedBlockBounds(text, startMarker, endMarker, targetPath);
   if (!bounds) return { found: false };
@@ -656,10 +645,9 @@ export function removeManagedBlock(
   endMarker: string,
   dryRun = false,
 ): { found: boolean; removed: boolean } {
-  assertNoSymlinkPath(rootDir, targetPath);
-  if (!lstatIfPresent(targetPath)) return { found: false, removed: false };
-  const rawBuf = readBufferSafe(rootDir, targetPath, MAX_MANAGED_FILE_BYTES);
-  const { bom, text } = splitPreservingStyle(rawBuf);
+  const original = readManagedFile(rootDir, targetPath);
+  if (!original) return { found: false, removed: false };
+  const { bom, text } = splitPreservingStyle(original);
   const bounds = findManagedBlockBounds(text, startMarker, endMarker, targetPath);
   if (!bounds) return { found: false, removed: false };
   if (!dryRun) {

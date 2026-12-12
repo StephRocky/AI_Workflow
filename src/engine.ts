@@ -1,7 +1,6 @@
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
-import { isDeepStrictEqual } from "node:util";
-import { isScalar, parseAllDocuments, visit } from "yaml";
 import {
   MAX_ARCHIVE_ENTRIES,
   MAX_ARCHIVE_FILE_BYTES,
@@ -76,6 +75,7 @@ const MAX_OUTPUT_TOTAL_BYTES = 128 * 1024 * 1024;
 const MAX_TREE_ENTRIES = MAX_ARCHIVE_ENTRIES * 4;
 const MAX_OVERLAY_TOTAL_BYTES = 32 * 1024 * 1024;
 const LOCAL_OVERRIDES_IGNORE_RULE = `/${PROJECT_LOCAL_OVERRIDES_DIR}/`;
+const require = createRequire(import.meta.url);
 
 export interface EngineOptions {
   cacheDir?: string;
@@ -294,6 +294,7 @@ function loadOverlayLayers(absProject: string): OverlayLayers {
 }
 
 function applyOverlayLayer(projected: Map<string, Buffer>, overlay: Map<string, Buffer>): void {
+  if (overlay.size === 0) return;
   for (const [rel, data] of overlay) {
     if (!rel.endsWith(".append.md")) projected.set(rel, data);
   }
@@ -401,6 +402,7 @@ function renderYamlTemplate(
   vars: Record<string, TemplateVarValue>,
   plainVars: Record<string, string>,
 ): string {
+  const { isScalar, parseAllDocuments, visit } = require("yaml") as typeof import("yaml");
   const invalid = (detail: string): never => {
     throw new WfError("ERR_TEMPLATE_YAML", `Invalid YAML template "${relative}": ${detail}`, 2);
   };
@@ -507,19 +509,6 @@ function resolveProjectPack(
       ? { baseDir: absProject, cacheDir: options.cacheDir }
       : { baseDir: absProject };
   return resolvePack(config.pack, resolveOpts);
-}
-
-function resolveProjectPacks(
-  absProject: string,
-  team: ProjectConfig,
-  effective: ProjectConfig,
-  options?: EngineOptions,
-): { teamPack: ResolvedPack; activePack: ResolvedPack } {
-  const teamPack = resolveProjectPack(absProject, team, options);
-  const activePack = isDeepStrictEqual(team.pack, effective.pack)
-    ? teamPack
-    : resolveProjectPack(absProject, effective, options);
-  return { teamPack, activePack };
 }
 
 function configDigest(config: ProjectConfig): string {
@@ -653,6 +642,22 @@ function parseProjectionLock(bytes: Buffer, allowBom = false): Record<string, un
   }
 }
 
+function readManagedProjectionLock(wfDir: string) {
+  const lockPath = resolveSafeChild(wfDir, LOCKFILE_NAME);
+  if (!lstatIfPresent(lockPath)?.isFile()) return undefined;
+  const bytes = readBufferSafe(wfDir, lockPath, MAX_CONFIG_BYTES);
+  const lock = parseProjectionLock(bytes, true);
+  if (
+    lock?.schema_version === 2 &&
+    typeof lock.pack_name === "string" &&
+    typeof lock.pack_digest === "string" &&
+    Array.isArray(lock.sources)
+  ) {
+    return { bytes, lock };
+  }
+  return undefined;
+}
+
 function isValidLockTimestamp(timestamp: unknown): timestamp is string {
   return (
     typeof timestamp === "string" &&
@@ -733,12 +738,46 @@ function projectionMatches(
   return !drifted && actualEntries.size === expectedEntries.size;
 }
 
+function requireSyncedProjection(
+  absProject: string,
+  projected: Map<string, Buffer>,
+  lockMeta: Omit<ProjectLockfile, "synced_at">,
+): void {
+  const root = resolveSafeChild(absProject, WORKFLOW_DIR_NAME);
+  const rootStat = lstatIfPresent(root);
+  if (rootStat) {
+    if (!rootStat.isDirectory()) {
+      throw new WfError("ERR_WORKFLOW_DIR_INVALID", `${WORKFLOW_DIR_NAME} must be a directory.`, 2);
+    }
+    const previous = readManagedProjectionLock(root);
+    if (!previous) {
+      throw new WfError(
+        "ERR_UNMANAGED_WORKFLOW_DIR",
+        `Move the unmanaged "${WORKFLOW_DIR_NAME}" directory aside before running "wf sync".`,
+        2,
+      );
+    }
+    const timestamp = previous.lock.synced_at;
+    if (
+      isValidLockTimestamp(timestamp) &&
+      previous.bytes.equals(serializeLock({ ...lockMeta, synced_at: timestamp }))
+    ) {
+      const entries = validateFileTree(new Map(projected).set(LOCKFILE_NAME, previous.bytes));
+      if (projectionMatches(root, rootStat, previous.bytes, projected, entries)) return;
+    }
+  }
+  throw new WfError(
+    "ERR_SYNC_REQUIRED",
+    'The workflow projection is missing, outdated, or modified. Run "wf sync" before generating files.',
+    1,
+  );
+}
+
 function syncLocked(
   absProject: string,
   config: ProjectConfig,
   pack: ResolvedPack,
   teamConfig: ProjectConfig,
-  teamPack: ResolvedPack,
 ): SyncResult {
   const overlays = loadOverlayLayers(absProject);
   const projected = buildProjection(pack, config, overlays);
@@ -751,15 +790,14 @@ function syncLocked(
   projected.set(LOCKFILE_NAME, serializeLock(lockfile));
   const expectedEntries = validateFileTree(projected);
 
-  if (teamPack !== pack) checkPackReferences(teamPack);
-  const msg = getMessages(resolveLocale(teamConfig.locale, teamPack.manifest.locale));
+  const msg = getMessages(resolveLocale(teamConfig.locale, pack.manifest.locale));
   const agentsPath = resolveSafeChild(absProject, "AGENTS.md");
   const agents = prepareManagedBlock(
     absProject,
     agentsPath,
     AGENTS_BLOCK_START,
     AGENTS_BLOCK_END,
-    buildAgentsManagedBlock(teamPack, teamConfig),
+    buildAgentsManagedBlock(pack, teamConfig),
     {
       position: "top",
       createDefaultPrefix: msg.agentsDefaultHeader(
@@ -773,7 +811,7 @@ function syncLocked(
     gitignorePath,
     GITIGNORE_BLOCK_START,
     GITIGNORE_BLOCK_END,
-    buildDefaultGitignoreBlock(teamPack, teamConfig),
+    buildDefaultGitignoreBlock(pack, teamConfig),
     { moveToEnd: true },
   );
   const edits: FileEdit[] = [];
@@ -797,24 +835,15 @@ function syncLocked(
   }
   let upToDate = false;
   if (existing) {
-    const previousLock = resolveSafeChild(wfDir, LOCKFILE_NAME);
-    const lockBytes = lstatIfPresent(previousLock)?.isFile()
-      ? readBufferSafe(wfDir, previousLock, MAX_CONFIG_BYTES)
-      : undefined;
-    const lock = lockBytes && parseProjectionLock(lockBytes, true);
-    if (
-      !lockBytes ||
-      lock?.schema_version !== 2 ||
-      typeof lock.pack_name !== "string" ||
-      typeof lock.pack_digest !== "string" ||
-      !Array.isArray(lock.sources)
-    ) {
+    const managedLock = readManagedProjectionLock(wfDir);
+    if (!managedLock) {
       throw new WfError(
         "ERR_UNMANAGED_WORKFLOW_DIR",
         `Refusing to replace unmanaged directory "${WORKFLOW_DIR_NAME}".`,
         2,
       );
     }
+    const { bytes: lockBytes, lock } = managedLock;
     try {
       const { synced_at: timestamp } = lock;
       upToDate =
@@ -929,8 +958,8 @@ export function syncProject(projectDir: string, options?: EngineOptions): SyncRe
   return withFileLock(lockPath, () => {
     const { team, effective } = loadProjectConfigFromDisk(absProject);
     requireEnabled(effective);
-    const { teamPack, activePack } = resolveProjectPacks(absProject, team, effective, options);
-    return syncLocked(absProject, effective, activePack, team, teamPack);
+    const pack = resolveProjectPack(absProject, team, options);
+    return syncLocked(absProject, effective, pack, team);
   });
 }
 
@@ -989,14 +1018,14 @@ export function initProject(projectDir: string, options: InitProjectOptions): In
       throw new WfError("ERR_SCHEMA", "Project config must contain valid UTF-8 text.", 2);
     }
     const teamConfig = parseProjectConfig(baseYaml);
-    let config = parseProjectConfig(baseYaml, localYaml);
+    let config = localYaml === undefined ? teamConfig : parseProjectConfig(baseYaml, localYaml);
     requireEnabled(config);
-    const { teamPack, activePack } = resolveProjectPacks(absProject, teamConfig, config, options);
+    const pack = resolveProjectPack(absProject, teamConfig, options);
     if (writeConfig) {
       configObj.pack = teamConfig.pack;
       const yaml = serializeYaml(configObj);
       config = parseProjectConfig(yaml, localYaml);
-      const msg = getMessages(resolveLocale(teamConfig.locale, teamPack.manifest.locale));
+      const msg = getMessages(resolveLocale(teamConfig.locale, pack.manifest.locale));
       const output = Buffer.from(`${msg.projectConfigHeader}\n${yaml}`);
       if (output.length > MAX_CONFIG_BYTES) {
         throw new WfError("ERR_FILE_LIMIT", "Project config exceeds the metadata size limit.", 2);
@@ -1013,7 +1042,7 @@ export function initProject(projectDir: string, options: InitProjectOptions): In
       skippedFiles.push(PROJECT_CONFIG_FILE);
     }
 
-    const scaffold = scaffoldOutputs(teamPack, {
+    const scaffold = scaffoldOutputs(pack, {
       PROJECT_NAME: path.basename(absProject),
       DATE: todayIso(),
     });
@@ -1033,7 +1062,7 @@ export function initProject(projectDir: string, options: InitProjectOptions): In
         applyEdit(absProject, edit);
         done.push(edit);
       }
-      const sync = syncLocked(absProject, config, activePack, teamConfig, teamPack);
+      const sync = syncLocked(absProject, config, pack, teamConfig);
       return {
         project_dir: absProject,
         created_files: createdFiles.sort(),
@@ -1050,21 +1079,6 @@ export function initProject(projectDir: string, options: InitProjectOptions): In
 export interface UninstallProjectOptions {
   purge?: boolean;
   dryRun?: boolean;
-}
-
-function isManagedWorkflowDir(wfDir: string): boolean {
-  const previousLock = resolveSafeChild(wfDir, LOCKFILE_NAME);
-  const lockBytes = lstatIfPresent(previousLock)?.isFile()
-    ? readBufferSafe(wfDir, previousLock, MAX_CONFIG_BYTES)
-    : undefined;
-  const lock = lockBytes && parseProjectionLock(lockBytes, true);
-  return Boolean(
-    lockBytes &&
-      lock?.schema_version === 2 &&
-      typeof lock.pack_name === "string" &&
-      typeof lock.pack_digest === "string" &&
-      Array.isArray(lock.sources),
-  );
 }
 
 function isUntouchedDefaultAgents(absProject: string, remainingText: string): boolean {
@@ -1093,7 +1107,7 @@ function uninstallLocked(absProject: string, options?: UninstallProjectOptions):
     if (!wfStat.isDirectory()) {
       throw new WfError("ERR_WORKFLOW_DIR_INVALID", `${WORKFLOW_DIR_NAME} must be a directory.`, 2);
     }
-    if (!isManagedWorkflowDir(wfDir)) {
+    if (!readManagedProjectionLock(wfDir)) {
       throw new WfError(
         "ERR_UNMANAGED_WORKFLOW_DIR",
         `Refusing to remove unmanaged directory "${WORKFLOW_DIR_NAME}".`,
@@ -1340,6 +1354,15 @@ export function generateFromTemplate(
     );
   }
 
+  const itemTitle = options?.title?.trim() || itemId;
+  const builtInVars = {
+    ID: itemId,
+    TASK_ID: itemId,
+    TITLE: itemTitle,
+    TASK_TITLE: itemTitle,
+    DATE: todayIso(),
+    GENERATOR: generatorName,
+  };
   const normalizedCustomVars: Record<string, string> = Object.create(null);
   if (options?.vars) {
     for (const [rawKey, val] of Object.entries(options.vars)) {
@@ -1351,6 +1374,13 @@ export function generateFromTemplate(
         );
       }
       const key = rawKey.toUpperCase();
+      if (Object.hasOwn(builtInVars, key)) {
+        throw new WfError(
+          "ERR_INVALID_VAR",
+          `Cannot override built-in template variable "${key}".`,
+          2,
+        );
+      }
       if (typeof val !== "string" || Object.hasOwn(normalizedCustomVars, key)) {
         throw new WfError(
           "ERR_INVALID_VAR",
@@ -1370,6 +1400,9 @@ export function generateFromTemplate(
     const { effective: config } = loadProjectConfigFromDisk(absProject);
     requireEnabled(config);
     const pack = resolveProjectPack(absProject, config, options);
+    const overlays = loadOverlayLayers(absProject);
+    const projected = buildProjection(pack, config, overlays);
+    requireSyncedProjection(absProject, projected, expectedLock(pack, config, overlays));
     const generators = pack.manifest.generators;
     const gen =
       generators && Object.hasOwn(generators, generatorName)
@@ -1390,28 +1423,14 @@ export function generateFromTemplate(
       throw new WfError("ERR_TARGET_EXISTS", `Output directory already exists: "${outAbsDir}"`, 2);
     }
 
-    // Build merged projection (incl. Layer 3/4 overlays) so generator templates respect overrides
-    const overlays = loadOverlayLayers(absProject);
-    const projected = buildProjection(pack, config, overlays);
-
     ensureDirSafe(absProject, path.dirname(outAbsDir));
     const staging = fs.mkdtempSync(path.join(path.dirname(outAbsDir), ".wf-gen-"));
     try {
       const createdFiles: string[] = [];
-      const itemTitle = options?.title?.trim() || itemId;
-      const date = todayIso();
-
       const yamlVars: Record<string, TemplateVarValue> = Object.assign(
         Object.create(null),
         gen.default_vars,
-        {
-          ID: itemId,
-          TASK_ID: itemId,
-          TITLE: itemTitle,
-          TASK_TITLE: itemTitle,
-          DATE: date,
-          GENERATOR: generatorName,
-        },
+        builtInVars,
       );
       for (const [key, value] of Object.entries(normalizedCustomVars)) {
         yamlVars[key] = value === "true" ? true : value === "false" ? false : value;
@@ -1446,7 +1465,7 @@ export function generateFromTemplate(
 
       if (createdFiles.length === 0) {
         const readmeAbs = path.join(staging, "README.md");
-        const readme = `# ${itemTitle} (${itemId})\n\n- Created: ${date}\n`;
+        const readme = `# ${itemTitle} (${itemId})\n\n- Created: ${builtInVars.DATE}\n`;
         if (Buffer.byteLength(readme) > MAX_ARCHIVE_FILE_BYTES) {
           throw new WfError("ERR_FILE_LIMIT", "Rendered output exceeds the file size limit.", 2);
         }
@@ -1680,10 +1699,9 @@ function inspectProject(
   }
 
   let pack: ResolvedPack;
-  let teamPack: ResolvedPack;
   try {
-    ({ teamPack, activePack: pack } = resolveProjectPacks(absProject, teamConfig, config, options));
-    checkPackReferences(teamPack);
+    pack = resolveProjectPack(absProject, teamConfig, options);
+    checkPackReferences(pack);
   } catch (err) {
     diagnostics.push({
       level: "error",
@@ -1791,7 +1809,7 @@ function inspectProject(
           AGENTS_BLOCK_START,
           AGENTS_BLOCK_END,
           agentsPath,
-          buildAgentsManagedBlock(teamPack, teamConfig),
+          buildAgentsManagedBlock(pack, teamConfig),
         )
       ) {
         diagnostics.push({
@@ -1835,7 +1853,7 @@ function inspectProject(
         GITIGNORE_BLOCK_START,
         GITIGNORE_BLOCK_END,
         gitignorePath,
-        buildDefaultGitignoreBlock(teamPack, teamConfig),
+        buildDefaultGitignoreBlock(pack, teamConfig),
         true,
       )
     ) {
