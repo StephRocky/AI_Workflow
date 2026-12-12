@@ -141,20 +141,57 @@ description: "Minimal single-file guide pack"
     expect(doctorProject(project).ok).toBe(true);
   });
 
-  it("rejects missing entry/gitignore files, empty content_dir, reserved config.yaml, marker injection, and prototype pollution", () => {
+  it("creates a manifest-only Pack that can be validated, bundled and installed", () => {
+    const ws = mkTmp("manifest-only");
+    const pack = path.join(ws, "pack");
+    const output: string[] = [];
+    const code = runCli(["pack", "init", "pack", "--name", "blank", "--json"], {
+      cwd: ws,
+      stdout: (line) => output.push(line),
+      stderr: (line) => output.push(line),
+    });
+    expect(code).toBe(0);
+    expect(JSON.parse(output.join("\n"))).toMatchObject({ ok: true, created_files: ["pack.yaml"] });
+    expect(fs.readdirSync(pack)).toEqual(["pack.yaml"]);
+    const manifest = path.join(pack, "pack.yaml");
+    const original = fs.readFileSync(manifest, "utf8");
+    expect(parseYamlStrict(original, manifest)).toEqual({
+      schema_version: 2,
+      name: "blank",
+      version: "0.1.0",
+      description: "Custom AI workflow pack.",
+    });
+    expect(() => initPack(pack)).toThrow(expect.objectContaining({ code: "ERR_PACK_EXISTS" }));
+    expect(fs.readFileSync(manifest, "utf8")).toBe(original);
+    expect(validatePack(pack).ok).toBe(true);
+    const bundle = bundlePack(pack, { outFile: path.join(ws, "blank.tgz") });
+    expect(bundle.file_count).toBe(1);
+    const project = path.join(ws, "app");
+    const cacheDir = path.join(ws, "cache");
+    initProject(project, { packSource: `tgz:${bundle.output_path}`, cacheDir });
+    expect(fs.readdirSync(path.join(project, ".ai-workflow"))).toEqual([".lock.json"]);
+    expect(fs.existsSync(path.join(project, "docs"))).toBe(false);
+    expect(doctorProject(project, { cacheDir }).ok).toBe(true);
+  });
+
+  it("rejects missing declared assets, reserved config.yaml, marker injection, and prototype pollution", () => {
     const ws = mkTmp("invalid-packs");
 
     // Missing entry file
     const p1 = path.join(ws, "bad-entry");
     initPack(p1, { name: "bad-entry" });
-    fs.unlinkSync(path.join(p1, "entry.md"));
+    fs.appendFileSync(path.join(p1, "pack.yaml"), "entry: {file: entry.md}\ncontent_dir: assets\n");
     const r1 = validatePack(p1);
     expect(r1.ok).toBe(false);
     expect(r1.diagnostics.some((d) => d.code === "PACK_MISSING_FILE")).toBe(true);
+    expect(r1.diagnostics).toContainEqual(
+      expect.objectContaining({ code: "PACK_MISSING_DIR", path: "assets" }),
+    );
 
     // Reserved config.yaml inside content_dir
     const p2 = path.join(ws, "reserved-config");
     initPack(p2, { name: "reserved-config" });
+    fs.mkdirSync(path.join(p2, "content"));
     fs.writeFileSync(path.join(p2, "content", "Config.YAML"), "hijack: true\n");
     const r2 = validatePack(p2);
     expect(r2.ok).toBe(false);
@@ -163,6 +200,7 @@ description: "Minimal single-file guide pack"
     // Managed block marker injection inside entry
     const p3 = path.join(ws, "marker-inject");
     initPack(p3, { name: "marker-inject" });
+    fs.appendFileSync(path.join(p3, "pack.yaml"), "entry: {file: entry.md}\n");
     fs.writeFileSync(path.join(p3, "entry.md"), `hello\n${AGENTS_BLOCK_END}\ninjected\n`);
     const r3 = validatePack(p3);
     expect(r3.ok).toBe(false);
@@ -335,17 +373,29 @@ generators:
     const middle = path.join(workspace, "middle");
     const leaf = path.join(workspace, "leaf");
     initPack(base, { name: "base" });
-    fs.mkdirSync(middle);
+    fs.appendFileSync(
+      path.join(base, "pack.yaml"),
+      "content_dir: materials\nentry: Base entry\ngitignore: [base.tmp]\ngenerators:\n  task:\n    output_dir: work/base\n    templates_dir: templates/task\n    default_vars: { PHASE: 1-plan }\n",
+    );
+    const templates = path.join(base, "materials", "templates", "task");
+    fs.mkdirSync(templates, { recursive: true });
+    fs.writeFileSync(path.join(templates, "guide.md"), "# {{TITLE}}\n");
+    initPack(middle, { name: "middle", extendsSource: "file:../base" });
     fs.mkdirSync(leaf);
-    fs.writeFileSync(
+    fs.appendFileSync(
       path.join(middle, "pack.yaml"),
-      "schema_version: 2\nname: middle\nversion: 1.0.0\ndescription: fixture\nextends: ['file:../base']\ngenerators:\n  task:\n    default_vars: { TRACK: fast }\nconfig:\n  nested: { a: 1, b: 2 }\n",
+      "generators:\n  task:\n    default_vars: { TRACK: fast }\nconfig:\n  nested: { a: 1, b: 2 }\n",
     );
     fs.writeFileSync(
       path.join(leaf, "pack.yaml"),
       "schema_version: 2\nname: leaf\nversion: 1.0.0\ndescription: fixture\nextends: ['file:../middle']\ngenerators:\n  task:\n    output_dir: work/wip\nconfig:\n  nested: { b: 20, c: 30 }\n",
     );
     const resolved = resolvePack({ source: `file:${leaf}` }, { baseDir: workspace });
+    expect(resolved.manifest).toMatchObject({
+      content_dir: "materials",
+      entry: "Base entry",
+      gitignore: ["base.tmp"],
+    });
     expect(resolved.manifest.generators?.task).toMatchObject({
       output_dir: "work/wip",
       templates_dir: "templates/task",
@@ -354,6 +404,7 @@ generators:
     expect(resolved.manifest.config).toMatchObject({
       nested: { a: 1, b: 20, c: 30 },
     });
+    expect(validatePack(leaf).ok).toBe(true);
   });
 });
 
@@ -683,21 +734,9 @@ describe("Security regressions for pack inputs, archives, and filesystem", () =>
     const external = path.join(workspace, "host-pack");
     const child = path.join(workspace, "child-pack");
     initPack(external, { name: "host-pack" });
-    initPack(child, { name: "child-pack" });
-    const manifest = path.join(child, "pack.yaml");
-    fs.writeFileSync(
-      manifest,
-      fs
-        .readFileSync(manifest, "utf8")
-        .replace("locale: zh\n", `locale: zh\nextends:\n  - source: "file:${external}"\n`),
-    );
+    initPack(child, { name: "child-pack", extendsSource: `file:${external}` });
     const archive = createDeterministicTarGz([
-      { path: "pack/pack.yaml", data: fs.readFileSync(manifest) },
-      { path: "pack/entry.md", data: fs.readFileSync(path.join(child, "entry.md")) },
-      {
-        path: "pack/content/README.md",
-        data: fs.readFileSync(path.join(child, "content/README.md")),
-      },
+      { path: "pack/pack.yaml", data: fs.readFileSync(path.join(child, "pack.yaml")) },
     ]);
     const tgz = path.join(workspace, "escape.tgz");
     fs.writeFileSync(tgz, archive);
@@ -786,6 +825,8 @@ describe("Security regressions for pack inputs, archives, and filesystem", () =>
     const before = fs.readFileSync(path.join(project, ".ai-workflow/.lock.json"));
     const packCopy = mkTmp("pack-copy");
     initPack(packCopy, { name: "copy-pack" });
+    fs.appendFileSync(path.join(packCopy, "pack.yaml"), "entry: {file: entry.md}\n");
+    fs.writeFileSync(path.join(packCopy, "entry.md"), "> Original workflow entry\n");
     initProject(project, { packSource: `file:${packCopy}`, force: true });
     const lockBefore = fs.readFileSync(path.join(project, ".ai-workflow/.lock.json"));
     fs.writeFileSync(path.join(packCopy, "entry.md"), "> Updated workflow entry v0.2.0\n");
@@ -927,18 +968,17 @@ describe("Micro-kernel integrity regressions", () => {
     const ws = mkTmp("gen-yaml-binary");
     const pack = path.join(ws, "pack");
     initPack(pack, { name: "gen-pack" });
+    fs.appendFileSync(
+      path.join(pack, "pack.yaml"),
+      "generators:\n  task:\n    output_dir: out\n    templates_dir: templates/task\n    default_vars: { FLAG: false, COUNT: 3 }\n",
+    );
+    fs.mkdirSync(path.join(pack, "content", "templates", "task"), { recursive: true });
     fs.writeFileSync(
       path.join(pack, "content", "templates", "task", "meta.yaml"),
       'id: {{ID}}\nflag: {{FLAG}}\ncount: {{COUNT}}\ntitle: "prefix {{TITLE}}"\n',
     );
     const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0x00]);
     fs.writeFileSync(path.join(pack, "content", "templates", "task", "logo.png"), pngBytes);
-    fs.writeFileSync(
-      path.join(pack, "pack.yaml"),
-      fs
-        .readFileSync(path.join(pack, "pack.yaml"), "utf8")
-        .replace("PHASE: 1-plan", "PHASE: 1-plan\n      FLAG: false\n      COUNT: 3"),
-    );
 
     const project = path.join(ws, "app");
     initProject(project, { packSource: `file:${pack}` });
@@ -1086,14 +1126,10 @@ describe("Alpha.2 privacy, source and configuration boundaries", () => {
     const pack = path.join(root, "pack");
     const project = path.join(root, "project");
     initPack(pack, { name: "ignore-rules" });
-    const manifest = path.join(pack, "pack.yaml");
-    const yaml = fs
-      .readFileSync(manifest, "utf8")
-      .replace(
-        /^gitignore:[\s\S]*?(?=^config:)/m,
-        'gitignore: ["!/.ai-project.local.yaml", "*.log", "!keep.log", "*.log"]\n',
-      );
-    fs.writeFileSync(manifest, yaml);
+    fs.appendFileSync(
+      path.join(pack, "pack.yaml"),
+      'gitignore: ["!/.ai-project.local.yaml", "*.log", "!keep.log", "*.log"]\n',
+    );
     initProject(project, { packSource: `file:${pack}` });
     execFileSync("git", ["init", "-q"], { cwd: project });
     const checkIgnore = (file: string) =>
@@ -1125,16 +1161,13 @@ describe("Alpha.2 privacy, source and configuration boundaries", () => {
     const project = path.join(root, "project");
     initPack(team, { name: "team" });
     initPack(personal, { name: "personal" });
-    fs.writeFileSync(path.join(team, "entry.md"), "Team entry\n");
-    fs.writeFileSync(path.join(personal, "entry.md"), "Personal entry\n");
-    fs.appendFileSync(path.join(personal, "pack.yaml"), "\n# Personal Pack\n");
-    const personalManifest = path.join(personal, "pack.yaml");
-    fs.writeFileSync(
-      personalManifest,
-      fs
-        .readFileSync(personalManifest, "utf8")
-        .replace(/^gitignore:[\s\S]*?(?=^config:)/m, 'gitignore: ["personal.cache"]\n'),
+    fs.appendFileSync(path.join(team, "pack.yaml"), "entry: Team entry\n");
+    fs.appendFileSync(
+      path.join(personal, "pack.yaml"),
+      'entry: Personal entry\ngitignore: ["personal.cache"]\n',
     );
+    fs.mkdirSync(path.join(personal, "content"));
+    fs.writeFileSync(path.join(personal, "content", "notes.md"), "Private notes\n");
     fs.mkdirSync(project);
     const localConfig = path.join(project, ".ai-project.local.yaml");
     fs.writeFileSync(localConfig, `pack: "file:${personal}"\nconfig: {local_answer: 'personal'}\n`);
@@ -1145,6 +1178,8 @@ describe("Alpha.2 privacy, source and configuration boundaries", () => {
     expect(fs.readFileSync(agents, "utf8")).toContain("Team entry");
     expect(fs.readFileSync(agents, "utf8")).not.toContain("Personal entry");
     expect(fs.readFileSync(ignore, "utf8")).not.toContain("personal.cache");
+    const notes = path.join(project, ".ai-workflow/notes.md");
+    expect(fs.readFileSync(notes, "utf8")).toBe("Private notes\n");
     const settings = path.join(project, ".ai-workflow/config.yaml");
     expect(parseYamlStrict(fs.readFileSync(settings, "utf8"), "fixture")).toMatchObject({
       local_answer: "personal",
@@ -1167,7 +1202,8 @@ describe("Alpha.2 privacy, source and configuration boundaries", () => {
     syncProject(project);
     expect(fs.readFileSync(agents)).toEqual(agentsBefore);
     expect(fs.readFileSync(ignore)).toEqual(ignoreBefore);
-    expect(fs.readFileSync(settings, "utf8")).not.toContain("local_answer");
+    expect(fs.existsSync(settings)).toBe(false);
+    expect(fs.existsSync(notes)).toBe(false);
   });
 
   it("rejects ignored reserved content and metadata sources consistently", () => {
@@ -1175,7 +1211,7 @@ describe("Alpha.2 privacy, source and configuration boundaries", () => {
     const pack = path.join(root, "pack");
     initPack(pack, { name: "metadata-boundary" });
     const reserved = path.join(pack, "content", ".LOCK.JSON");
-    fs.mkdirSync(reserved);
+    fs.mkdirSync(reserved, { recursive: true });
     expect(validatePack(pack).diagnostics).toContainEqual(
       expect.objectContaining({ code: "ERR_RESERVED_FILE" }),
     );
@@ -1195,16 +1231,13 @@ describe("Alpha.2 privacy, source and configuration boundaries", () => {
     const root = mkTmp("declared-assets");
     const pack = path.join(root, "pack");
     initPack(pack, { name: "declared-assets" });
-    const manifest = path.join(pack, "pack.yaml");
-    fs.writeFileSync(
-      manifest,
-      fs
-        .readFileSync(manifest, "utf8")
-        .replace(
-          /^gitignore:[\s\S]*?(?=^config:)/m,
-          "gitignore: {file: ignores.txt}\nscaffold_dir: scaffold\n",
-        ),
+    fs.appendFileSync(
+      path.join(pack, "pack.yaml"),
+      "entry: {file: entry.md}\ngitignore: {file: ignores.txt}\nscaffold_dir: scaffold\n",
     );
+    fs.writeFileSync(path.join(pack, "entry.md"), "Pack entry\n");
+    fs.mkdirSync(path.join(pack, "content"));
+    fs.writeFileSync(path.join(pack, "content", "README.md"), "Pack guide\n");
     fs.writeFileSync(path.join(pack, "ignores.txt"), "*.scratch\n");
     fs.mkdirSync(path.join(pack, "scaffold"));
     fs.writeFileSync(path.join(pack, "scaffold", "guide.md"), "Scaffold guide\n");
@@ -1257,8 +1290,11 @@ describe("Alpha.2 privacy, source and configuration boundaries", () => {
     const pack = path.join(root, "pack");
     const project = path.join(root, "project");
     initPack(pack, { name: "missing-template" });
+    fs.appendFileSync(
+      path.join(pack, "pack.yaml"),
+      "generators:\n  task:\n    output_dir: docs/wip\n    templates_dir: templates/task\n",
+    );
     const templates = path.join(pack, "content", "templates", "task");
-    fs.rmSync(templates, { recursive: true });
     expect(() => initProject(project, { packSource: `file:${pack}` })).toThrow(
       expect.objectContaining({ code: "PACK_MISSING_DIR" }),
     );

@@ -29,7 +29,7 @@ Usage:
   wf new <generator> <id> [dir] [--title <title>] [--var key=val ...] [--json]
   wf task <id> [dir] [--title <title>] [--var key=val ...] [--json]   (shortcut for "wf new task <id>")
   wf doctor [dir] [--json]
-  wf pack init <dir> [--name <name>] [--extends <source>] [--json]
+  wf pack init <dir> [--name <name>] [--description <text>] [--extends <source>] [--json]
   wf pack validate <dir> [--json]
   wf pack bundle <dir> [--out <file.tgz>] [--json]
 
@@ -306,7 +306,7 @@ export function runCli(argv: string[], customIo?: CliIO): number {
         if (!targetDir) {
           throw new WfError(
             "ERR_MISSING_ARG",
-            "Usage: wf pack init <dir> [--name <name>] [--extends <source>]",
+            "Usage: wf pack init <dir> [--name <name>] [--description <text>] [--extends <source>]",
             2,
           );
         }

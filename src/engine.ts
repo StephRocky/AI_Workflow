@@ -33,7 +33,6 @@ import {
 import { SUPPORTED_LOCALES, getMessages, resolveLocale } from "./i18n.js";
 import { resolvePack } from "./resolver.js";
 import {
-  DEFAULT_CONTENT_DIR,
   canonicalizeConfig,
   deepMergeConfig,
   isProjectControlPath,
@@ -1515,7 +1514,7 @@ function packReferenceDiagnostics(resolved: ResolvedPack): DiagnosticItem[] {
     }
   }
   const contentDir = resolveContentDir(m);
-  if (!directories.has(contentDir)) {
+  if (m.content_dir !== undefined && !directories.has(contentDir)) {
     diagnostics.push({
       level: "error",
       code: "PACK_MISSING_DIR",
@@ -1897,10 +1896,10 @@ export function initPack(
     assertNoSymlinkPath(path.dirname(absPack), path.dirname(absPack));
   }
   assertNoSymlinkPath(absPack, absPack);
-  if (lstatIfPresent(path.join(absPack, "pack.yaml"))) {
+  const manifestPath = path.join(absPack, "pack.yaml");
+  if (lstatIfPresent(manifestPath)) {
     throw new WfError("ERR_PACK_EXISTS", `pack.yaml already exists in "${absPack}".`, 2);
   }
-  fs.mkdirSync(absPack, { recursive: true });
   const fallbackName =
     path
       .basename(absPack)
@@ -1915,25 +1914,6 @@ export function initPack(
     name,
     version: "0.1.0",
     description,
-    locale: "zh",
-    content_dir: DEFAULT_CONTENT_DIR,
-    entry: { file: "entry.md" },
-    gitignore: ["docs/wip/*", "!docs/wip/README.md"],
-    config: {
-      roster: {
-        builder: [],
-        reviewer: [],
-      },
-    },
-    generators: {
-      task: {
-        output_dir: "docs/wip",
-        templates_dir: "templates/task",
-        default_vars: {
-          PHASE: "1-plan",
-        },
-      },
-    },
   };
   if (options?.extendsSource) {
     manifestObj.extends = [{ source: options.extendsSource }];
@@ -1941,46 +1921,8 @@ export function initPack(
 
   const manifestYaml = serializeYaml(manifestObj);
   parsePackManifest(manifestYaml);
-  const filesToWrite: Array<[string, string]> = [
-    ["pack.yaml", manifestYaml],
-    [
-      "entry.md",
-      `> **工作流入口（${name}）**：先读 \`.ai-workflow/README.md\` 与 \`.ai-workflow/config.yaml\`，按需加载本工作流规范。`,
-    ],
-    [
-      `${DEFAULT_CONTENT_DIR}/README.md`,
-      `# ${name}\n\n${description}\n\n- 生效配置：\`config.yaml\`（四层合并结果）\n- 主流程：\`workflow.md\`\n`,
-    ],
-    [
-      `${DEFAULT_CONTENT_DIR}/workflow.md`,
-      `# ${name} 工作流\n\n在此自由定义本工作流的岗位、事件总线、验收标准或任意协作规则。\n`,
-    ],
-    [
-      `${DEFAULT_CONTENT_DIR}/templates/task/01-brief.md`,
-      "# {{TITLE}}（`{{ID}}`）\n\n- 阶段：`{{PHASE}}`\n- 日期：{{DATE}}\n",
-    ],
-  ];
-
-  const created: string[] = [];
-  const edits = filesToWrite.map(([rel, content]) => {
-    const output = resolveSafeChild(absPack, rel);
-    if (lstatIfPresent(output)) {
-      throw new WfError("ERR_PACK_EXISTS", `Target file already exists in pack: "${rel}".`, 2);
-    }
-    return { rel, edit: { path: output, output: Buffer.from(content) } };
-  });
-  const done: FileEdit[] = [];
-  try {
-    for (const item of edits) {
-      applyEdit(absPack, item.edit);
-      done.push(item.edit);
-      created.push(item.rel);
-    }
-  } catch (err) {
-    undoEdits(absPack, done);
-    throw err;
-  }
-  return { pack_dir: absPack, created_files: created };
+  atomicWriteFile(absPack, manifestPath, manifestYaml, undefined, null);
+  return { pack_dir: absPack, created_files: ["pack.yaml"] };
 }
 
 export interface BundlePackOptions extends EngineOptions {

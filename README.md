@@ -71,6 +71,15 @@ wf new task feat-demo --title "示例需求" --var LEVEL=M
 wf task feat-demo --title "示例需求"
 ```
 
+### 新建 Pack
+
+```bash
+wf pack init ./my-pack --name my-pack
+wf pack validate ./my-pack
+```
+
+新建命令仅写入 `pack.yaml` 的四个必填字段。按需在清单里声明入口、脚手架和生成器，或在默认的 `content/` 中放入要投影的文件。
+
 完整配置项与缺省值请参阅 [docs/configuration-reference.md](docs/configuration-reference.md)，官方示范 Pack 请直接参阅 [packs/starter/pack.yaml](packs/starter/pack.yaml)。
 
 ---

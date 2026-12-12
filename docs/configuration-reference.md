@@ -27,7 +27,7 @@
 | `description` | `string` | 是 | 无 | Pack 一句话简介 |
 | `locale` | `"zh"` | 否 | `"zh"` | 引擎默认注释与兜底文案语言（子 Pack 覆盖父 Pack） |
 | `extends` | `PackSourceRef[]` | 否 | `[]` | 继承的父 Pack 列表，按声明顺序依次合并 |
-| `content_dir` | `string` | 否 | `"content"` | Pack 内 1:1 投影到 `.ai-workflow/` 的目录（禁止含 `.` 段，不可与 `scaffold_dir` 重叠，且不可包含引擎保留名 `.lock.json` / `config.yaml`） |
+| `content_dir` | `string` | 否 | `"content"` | Pack 内 1:1 投影到 `.ai-workflow/` 的目录。省略时允许空投影，有 `content/` 文件则自动投影。显式声明的目录须有可读文件，禁止含 `.` 段、与 `scaffold_dir` 重叠或占用引擎保留名 `.lock.json` / `config.yaml` |
 | `scaffold_dir` | `string` | 否 | `undefined`（未启用） | `wf init` 时 1:1 落盘到项目根目录的脚手架目录；已有文件自动跳过；`.tmpl` 文件渲染 `{{PROJECT_NAME}}` / `{{DATE}}` 并去后缀；禁止写入受保护控制路径 |
 | `entry` | `string \| { file: string }` | 否 | 1 行中性入口提示 | 注入项目根 `AGENTS.md` 受管区块的内容（`<!-- AI-WORKFLOW:START --> ... <!-- AI-WORKFLOW:END -->`）；严禁包含受管标记本身 |
 | `gitignore` | `string[] \| { file: string }` | 否 | `[]` | 追加进项目 `.gitignore` 受管区块的规则（引擎始终自动附加 5 条引擎控制面忽略项：`.ai-workflow/`、`.ai-workflow.lock`、`.ai-workflow.__txn-*/`、`.ai-project.local.yaml`、`.ai-overrides.local/`） |
@@ -86,7 +86,7 @@
 | `wf new <generator> <id> [dir] [--title <title>] [--var key=val ...] [--json]` | 按 Pack 声明的命名生成器实例化目录 |
 | `wf task <id> [dir] [--title <title>] [--var key=val ...] [--json]` | `wf new task <id>` 的快捷别名 |
 | `wf doctor [dir] [--json]` | 纯基建巡检：核验配置、继承链、`.lock.json` 与 `.ai-workflow/` 零漂移、受管区块完好与路径安全 |
-| `wf pack init <dir> [--name <name>] [--extends <source>] [--json]` | 生成极简 Pack 骨架 |
+| `wf pack init <dir> [--name <name>] [--description <text>] [--extends <source>] [--json]` | 仅生成 `pack.yaml`，写入协议必填的 `schema_version`、`name`、`version`、`description`，以及显式传入的 `extends` |
 | `wf pack validate <dir> [--json]` | 校验 Pack Schema、文件引用、投影碰撞与受管区块合法性 |
 | `wf pack bundle <dir> [--out <file.tgz>] [--json]` | 将合并后的清单、`content_dir`、`scaffold_dir` 及显式引用的入口和忽略规则文件打包为自包含、确定性 `.tgz` 并输出 SHA-256 |
 
