@@ -97,7 +97,7 @@ wf pack bundle ./my-pack
 
 ## 延伸阅读
 
-- [完整配置项与协议参考](docs/configuration-reference.md)：查看 `pack.yaml`、`.ai-project.yaml` 的全部字段说明与支持来源协议（`file:`、`git+https://`、`git+ssh://`、`tgz:`、`npm:`）。
+- [使用与配置指南](HOW_TO_USE.md)：查看 `pack.yaml`、`.ai-project.yaml` 的全部字段说明与支持来源协议（`file:`、`git+https://`、`git+ssh://`、`tgz:`、`npm:`）。
 - [官方示范 Pack](packs/starter/pack.yaml)：一份带完整注释的示例 Pack，展示入口、脚手架、配置和模板生成器的写法。
 
 ## 本地开发
